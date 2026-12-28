@@ -7,6 +7,10 @@ name: CI
 # also building every topic-branch push would compile each commit of an open PR
 # twice, and a branch without a PR is covered the moment one opens.
 on:
+  # A new compiler, runtime or runner image can break this library without a
+  # commit here, so the whole pipeline also runs every Monday.
+  schedule:
+    - cron: "50 4 * * 1"
   push:
     branches: [main]
   pull_request:
@@ -52,7 +56,7 @@ jobs:
 
   # Build + full test suite against stable compilers only — no beta, no nightly.
   #   stable             = whatever is current on the day the job runs
-  #   1.97 / 1.96 / 1.95 = the three most recent releases, pinned
+  #   stable minus N     = the releases before it
   test:
     name: Test (${{ matrix.toolchain }})
     needs: [lint]
@@ -61,7 +65,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        toolchain: ["stable", "1.97", "1.96", "1.95"]
+        toolchain: ["stable", "stable minus 1 release", "stable minus 2 releases"]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/rust
@@ -172,6 +176,11 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           toolchain: "1.88"
+      # Every other job resolves the newest heapless; this one takes the oldest
+      # Cargo.toml allows.
+      - run: |
+          floor=$(sed -n 's/^heapless09 = .*version = "\([0-9.]*\)".*/\1/p' Cargo.toml)
+          cargo update -p heapless@0.9 --precise "$floor"
       - run: cargo build --release --features heapless09 --verbose
       - run: cargo test --features heapless09 --verbose
 
