@@ -57,7 +57,7 @@ jobs:
   # a version that is already taken should cost seconds, not a full matrix.
   # ---------------------------------------------------------------------------
   guard:
-    name: Guard
+    name: Check version
     runs-on: ubuntu-latest
     # 9 s observed: two crates.io calls and some shell. The floor, not 4x --
     # 4x would be under a minute, tighter than a runner takes to warm up.
@@ -165,7 +165,7 @@ jobs:
   # to main and on pull requests.
   # ---------------------------------------------------------------------------
   ci-status:
-    name: CI passed on this commit
+    name: CI is green
     needs: guard
     runs-on: ubuntu-latest
     # 7 s observed: a checkout and one GitHub API query. Floor again.
@@ -210,7 +210,7 @@ jobs:
   # dev-dependency, fails here — and nowhere else in this pipeline.
   # ---------------------------------------------------------------------------
   package-smoke:
-    name: Package & smoke
+    name: Build package
     needs: guard
     runs-on: ubuntu-latest
     # 19 s observed with a warm Swatinem cache. A release runs on a cold
