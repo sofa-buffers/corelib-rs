@@ -1,0 +1,11 @@
+# The `heapless` feature (0.8) stays for compilers older than rustc 1.88. No 0.8
+# release fixes these; `heapless09` requires 0.9.4, which does. See the README.
+heapless@0.8.0 RUSTSEC-2026-0574
+heapless@0.8.0 RUSTSEC-2026-0575
+heapless@0.8.0 RUSTSEC-2026-0576
+heapless@0.8.0 RUSTSEC-2026-0577
+heapless@0.8.0 RUSTSEC-2026-0578
+heapless@0.8.0 RUSTSEC-2026-0579
+heapless@0.8.0 RUSTSEC-2026-0580
+heapless@0.8.0 RUSTSEC-2026-0581
+heapless@0.8.0 RUSTSEC-2026-0582
