@@ -346,7 +346,7 @@ impl StartsWithTokens for Vec<String> {
 }
 
 /// The MSRV job proves the 1.70 floor (`rust-version`) for what users build.
-/// `heapless09` pulls in heapless 0.9, whose own floor is 1.87, so the one
+/// `heapless09` pulls in heapless 0.9, whose own floor is 1.88, so the one
 /// thing that job must not do is enable it — `--all-features` included — or
 /// it fails for a reason the MSRV promise never covered. The feature is then
 /// owed a job at its own floor.
@@ -368,11 +368,11 @@ fn heapless09_stays_out_of_the_msrv_job_and_has_its_own_floor() {
     );
     assert!(
         !body.contains("--all-features") && !body.contains("heapless09"),
-        "the 1.70 job enables heapless09 (needs 1.87)"
+        "the 1.70 job enables heapless09 (needs 1.88)"
     );
     let body = code("heapless09-floor");
     assert!(
-        body.contains("toolchain: \"1.87\"") && body.contains("--features heapless09"),
-        "no job builds `heapless09` at its 1.87 floor"
+        body.contains("toolchain: \"1.88\"") && body.contains("--features heapless09"),
+        "no job builds `heapless09` at its 1.88 floor"
     );
 }

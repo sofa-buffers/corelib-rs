@@ -153,17 +153,17 @@ jobs:
       - run: cargo build --release --verbose
       # And with the `heapless` container impl (heapless 0.8), the optional
       # dependency a generated crate enables by default. Not `--all-features`:
-      # `heapless09` pulls in heapless 0.9, whose own floor is 1.87 — that
+      # `heapless09` pulls in heapless 0.9, whose own floor is 1.88 — that
       # feature is the one documented exception to the MSRV and has its own
       # job below.
       - run: cargo build --release --features heapless --verbose
 
   # The floor of the `heapless09` feature: heapless 0.9 declares
-  # `rust-version = "1.87"`, so the feature promises 1.87 and is built and
+  # `rust-version = "1.88"`, so the feature promises 1.88 and is built and
   # tested there. The `test` matrix covers it on every newer toolchain through
   # `--all-features`.
   heapless09-floor:
-    name: Test (heapless09, 1.87)
+    name: Test (heapless09, 1.88)
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -171,7 +171,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/rust
         with:
-          toolchain: "1.87"
+          toolchain: "1.88"
       - run: cargo build --release --features heapless09 --verbose
       - run: cargo test --features heapless09 --verbose
 
