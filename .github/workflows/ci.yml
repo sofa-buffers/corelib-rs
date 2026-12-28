@@ -58,7 +58,7 @@ jobs:
   #   stable             = whatever is current on the day the job runs
   #   stable minus N     = the releases before it
   test:
-    name: Test (${{ matrix.toolchain }})
+    name: Test (Rust ${{ matrix.toolchain }})
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -132,7 +132,7 @@ jobs:
   # unit (CORELIB_PLAN §12.1, steps 4-5). Stable only — the pinned-toolchain
   # legs above already prove the release *build* compiles on each of them.
   test-release:
-    name: Test (release profile)
+    name: Test (release build)
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -145,7 +145,7 @@ jobs:
   # dependency tree (serde_json -> zmij) needs 1.71+, so `cargo test` can't run
   # this far back — the MSRV promise covers what users compile, not our tests.
   msrv:
-    name: Build (MSRV 1.70)
+    name: Build (Rust 1.70)
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -167,7 +167,7 @@ jobs:
   # tested there. The `test` matrix covers it on every newer toolchain through
   # `--all-features`.
   heapless09-floor:
-    name: Test (heapless09, 1.88)
+    name: Test (Rust 1.88, heapless 0.9)
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -187,7 +187,7 @@ jobs:
   # Same suite on a big-endian host (IBM Z / s390x) under QEMU, proving the
   # little-endian wire format round-trips correctly off little-endian hardware.
   test-big-endian:
-    name: Test (big-endian, s390x)
+    name: Big endian (s390x)
     needs: [lint]
     runs-on: ubuntu-latest
     timeout-minutes: 20
