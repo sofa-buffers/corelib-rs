@@ -31,7 +31,7 @@ byte-for-byte, with every other `corelib-*` port.
 
 **Rust 1.70 or newer**, edition 2021. Builds on `std` only — use
 `corelib-rs-no-std` for embedded / `no_std`. The optional `heapless09` feature
-needs **Rust 1.87 or newer** (heapless 0.9's own minimum); every build without it
+needs **Rust 1.88 or newer** (heapless 0.9's own minimum); every build without it
 keeps the 1.70 floor.
 
 ### Dependencies
@@ -64,7 +64,14 @@ narrows either.
 | Feature | Default | Adds |
 |---------|:------:|------|
 | `heapless` | — | `sofab::seq::SeqVec` for heapless 0.8's `heapless::Vec<T, N>` (no wire code) |
-| `heapless09` | — | `sofab::seq::SeqVec` for heapless 0.9's `heapless::Vec<T, N, LenT>` (no wire code; needs Rust 1.87) |
+| `heapless09` | — | `sofab::seq::SeqVec` for heapless 0.9's `heapless::Vec<T, N, LenT>` (no wire code; needs Rust 1.88) |
+
+> **`heapless` (0.8) or `heapless09`:** RustSec lists soundness advisories against
+> heapless 0.8, and no 0.8 release fixes them; `heapless09` requires 0.9.4, which
+> does. This crate uses only `heapless::Vec` and `heapless::String`, but the
+> version you pin is also the one the rest of your project gets for every other
+> heapless type. Use `heapless` only when your compiler is older than 1.88 or
+> your project cannot move yet.
 
 `heapless` and `heapless09` exist for generated code that holds a schema-bounded
 wrapper array in fixed-capacity storage (sofabgen `rust.allow_dynamic: false`):
@@ -615,7 +622,7 @@ tests live in `tests/` and replay the shared vectors from
 CI runs the same commands plus fmt + clippy (`-D warnings`), on **stable** and the
 three most recent pinned stable releases, a library-only build at the declared
 **MSRV 1.70** (every feature but `heapless09`), the `heapless09` build and suite
-at its **1.87** floor, and the suite on a **big-endian** s390x host under QEMU.
+at its **1.88** floor, and the suite on a **big-endian** s390x host under QEMU.
 
 ## Benchmarks
 
