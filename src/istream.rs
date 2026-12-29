@@ -39,6 +39,10 @@ const FX_FP64: u8 = FixlenType::Fp64 as u8;
 const FX_STR: u8 = FixlenType::Str as u8;
 const FX_BLOB: u8 = FixlenType::Blob as u8;
 
+// The only valid fixlen word of each float subtype: its tag under its width.
+const WORD_FP32: Unsigned = 4 << 3 | FX_FP32 as Unsigned;
+const WORD_FP64: Unsigned = 8 << 3 | FX_FP64 as Unsigned;
+
 /// The decode outcome of one [`IStream::feed`] / [`decode`] call: where the
 /// decoder stands after the bytes it has consumed so far.
 ///
@@ -132,11 +136,39 @@ pub trait Visitor {
     /// A signed integer field, or a signed array element.
     fn signed(&mut self, id: Id, value: Signed) {}
 
-    /// A 32-bit float field, or an `fp32` array element.
+    /// A 32-bit float field, or an `fp32` array element unless
+    /// [`Visitor::fp32_run`] is overridden.
     fn fp32(&mut self, id: Id, value: f32) {}
 
-    /// A 64-bit float field, or an `fp64` array element.
+    /// A 64-bit float field, or an `fp64` array element unless
+    /// [`Visitor::fp64_run`] is overridden.
     fn fp64(&mut self, id: Id, value: f64) {}
+
+    /// The next elements of an `fp32` array, as their little-endian wire bytes.
+    ///
+    /// Every element of an `fp32` array arrives here and only here, in order.
+    /// One call carries all whole elements the current chunk holds, so a
+    /// contiguous message delivers an array in a single call and a chunked one
+    /// in several. A call never carries zero elements: an empty array is only
+    /// announced through [`Visitor::array_begin`]. A scalar field never arrives
+    /// here.
+    ///
+    /// By default each element goes to [`Visitor::fp32`]. Override this to take
+    /// the run as a block: [`arrays::append`](crate::arrays::append) adds it to
+    /// a container.
+    fn fp32_run(&mut self, id: Id, run: &[[u8; 4]]) {
+        for &wire in run {
+            self.fp32(id, f32::from_le_bytes(wire));
+        }
+    }
+
+    /// The next elements of an `fp64` array; the same contract as
+    /// [`Visitor::fp32_run`], falling back to [`Visitor::fp64`].
+    fn fp64_run(&mut self, id: Id, run: &[[u8; 8]]) {
+        for &wire in run {
+            self.fp64(id, f64::from_le_bytes(wire));
+        }
+    }
 
     /// A chunk of a string field. `total` is the full field length; `offset` is
     /// the byte position of this `chunk` within the field. For an empty string
@@ -296,6 +328,11 @@ enum Resume {
         signed: bool,
         remaining: usize,
     },
+    /// Mid scalar float: its bytes are carried, its header is done.
+    Float {
+        id: Id,
+        fp64: bool,
+    },
     /// Mid fixlen (float) array: `remaining` elements still to read. The element
     /// width is implied by `fp64` (4 or 8 bytes — §4.8 admits no other).
     ArrayFix {
@@ -304,6 +341,24 @@ enum Resume {
         remaining: usize,
     },
 }
+
+/// The one way parsing fails: the bytes are malformed ([`Error::InvalidMsg`]).
+///
+/// It carries no data, so a `Result<usize, Malformed>` fits two registers. With
+/// [`Error`] in its place every parse result goes through memory.
+#[derive(Clone, Copy)]
+struct Malformed;
+
+impl From<Error> for Malformed {
+    #[inline(always)]
+    fn from(e: Error) -> Self {
+        debug_assert!(e == Error::InvalidMsg);
+        Malformed
+    }
+}
+
+/// The cursor position a parsing step reached.
+type Parsed = core::result::Result<usize, Malformed>;
 
 /// Capacity of the carry buffer: the widest prefix of a single wire item that
 /// can outlive a chunk boundary, derived from this format's own constants
@@ -435,12 +490,13 @@ impl IStream {
             if matches!(self.resume, Resume::None) {
                 pos + self
                     .parse(&rest[pos..], visitor)
-                    .map_err(|e| self.latch(e))?
+                    .map_err(|_| self.latch(Error::InvalidMsg))?
             } else {
                 pos // the whole chunk went into the payload
             }
         } else {
-            self.parse(rest, visitor).map_err(|e| self.latch(e))?
+            self.parse(rest, visitor)
+                .map_err(|_| self.latch(Error::InvalidMsg))?
         };
         if consumed < rest.len() {
             self.stash(&rest[consumed..])?;
@@ -477,7 +533,7 @@ impl IStream {
         // so there is nothing left to stitch the next chunk onto.
         let consumed = self
             .parse(&buf[..stitched], visitor)
-            .map_err(|e| self.latch(e))?;
+            .map_err(|_| self.latch(Error::InvalidMsg))?;
 
         if consumed >= held {
             // The carried prefix reached the wire in full; `consumed - held`
@@ -572,7 +628,7 @@ impl IStream {
     /// incomplete small item the caller must carry to the next chunk. Long
     /// payloads (string/blob) and array progress are committed via `self.resume`,
     /// so they are never re-delivered.
-    fn parse<V: Visitor>(&mut self, buf: &[u8], v: &mut V) -> Result<usize> {
+    fn parse<V: Visitor>(&mut self, buf: &[u8], v: &mut V) -> Parsed {
         let mut pos = 0usize;
 
         // 1) Finish anything left in progress from a previous chunk. At most one
@@ -600,7 +656,7 @@ impl IStream {
             let wire = (header & 0x07) as u8;
             let id_raw = header >> 3;
             if id_raw > ID_MAX as Unsigned {
-                return Err(Error::InvalidMsg);
+                return Err(Malformed);
             }
             let id = id_raw as Id;
 
@@ -619,12 +675,33 @@ impl IStream {
                         Some(w) => w,
                         None => return Ok(field_start),
                     };
+                    // A float has exactly one valid word, so one compare settles
+                    // its subtype and its width.
+                    if word == WORD_FP32 {
+                        v.fixlen_begin(id, FixlenType::Fp32, 4);
+                        // A value straddling the chunk boundary resumes via
+                        // `Resume::Float` instead of re-parsing the header —
+                        // which would re-fire `fixlen_begin`.
+                        pos = self.float::<false, V>(buf, pos, id, v);
+                        if !matches!(self.resume, Resume::None) {
+                            return Ok(pos);
+                        }
+                        continue;
+                    }
+                    if word == WORD_FP64 {
+                        v.fixlen_begin(id, FixlenType::Fp64, 8);
+                        pos = self.float::<true, V>(buf, pos, id, v);
+                        if !matches!(self.resume, Resume::None) {
+                            return Ok(pos);
+                        }
+                        continue;
+                    }
                     // A scalar fixlen field's declared length is bounded by
                     // `FIXLEN_MAX` (§4.6, §6.2) — the fixlen ceiling, not the
                     // array one: §6.2 lists the two as independently settable,
                     // and a count word is what `ARRAY_MAX` bounds (§4.7/§4.8).
                     if (word >> 3) as u64 > FIXLEN_MAX {
-                        return Err(Error::InvalidMsg);
+                        return Err(Malformed);
                     }
                     let len = (word >> 3) as usize;
                     // Dispatch straight on the 3-bit subtype tag. Going through
@@ -644,31 +721,6 @@ impl IStream {
                     // field, `total == 0` included. A malformed float width is
                     // rejected first, so nothing is announced for it.
                     match (word & 0x07) as u8 {
-                        FX_FP32 => {
-                            if len != 4 {
-                                return Err(Error::InvalidMsg);
-                            }
-                            v.fixlen_begin(id, FixlenType::Fp32, len);
-                            // A scalar float is a one-element fixed-width run on
-                            // the wire; deliver it through `fix_array` (count 1)
-                            // so a value straddling the chunk boundary resumes via
-                            // `Resume::ArrayFix` instead of re-parsing the header —
-                            // which would re-fire `fixlen_begin`.
-                            pos = self.fix_array::<false, V>(buf, pos, id, 1, v);
-                            if !matches!(self.resume, Resume::None) {
-                                return Ok(pos);
-                            }
-                        }
-                        FX_FP64 => {
-                            if len != 8 {
-                                return Err(Error::InvalidMsg);
-                            }
-                            v.fixlen_begin(id, FixlenType::Fp64, len);
-                            pos = self.fix_array::<true, V>(buf, pos, id, 1, v);
-                            if !matches!(self.resume, Resume::None) {
-                                return Ok(pos);
-                            }
-                        }
                         tag @ (FX_STR | FX_BLOB) => {
                             let is_blob = tag == FX_BLOB;
                             let subtype = if is_blob {
@@ -701,7 +753,7 @@ impl IStream {
                                 return Ok(self.deliver_payload(buf, pos, v));
                             }
                         }
-                        _ => return Err(Error::InvalidMsg),
+                        _ => return Err(Malformed),
                     }
                 }
 
@@ -711,7 +763,7 @@ impl IStream {
                         None => return Ok(field_start),
                     };
                     if count > ARRAY_MAX {
-                        return Err(Error::InvalidMsg);
+                        return Err(Malformed);
                     }
                     v.array_begin(id, ArrayKind::Unsigned, count as usize);
                     pos = self.int_array::<false, V>(buf, pos, id, count as usize, v)?;
@@ -725,7 +777,7 @@ impl IStream {
                         None => return Ok(field_start),
                     };
                     if count > ARRAY_MAX {
-                        return Err(Error::InvalidMsg);
+                        return Err(Malformed);
                     }
                     v.array_begin(id, ArrayKind::Signed, count as usize);
                     pos = self.int_array::<true, V>(buf, pos, id, count as usize, v)?;
@@ -739,7 +791,7 @@ impl IStream {
                         None => return Ok(field_start),
                     };
                     if count > ARRAY_MAX {
-                        return Err(Error::InvalidMsg);
+                        return Err(Malformed);
                     }
                     // A fixlen array **always** carries its `fixlen_word`, even
                     // when empty (count == 0) — this is what distinguishes an
@@ -753,10 +805,10 @@ impl IStream {
                     // array; string/blob must use a sequence instead. Subtype
                     // and element width are one test: each float subtype admits
                     // exactly one width (§4.8).
-                    let fp64 = match ((word & 0x07) as u8, word >> 3) {
-                        (FX_FP32, 4) => false,
-                        (FX_FP64, 8) => true,
-                        _ => return Err(Error::InvalidMsg),
+                    let fp64 = match word {
+                        WORD_FP32 => false,
+                        WORD_FP64 => true,
+                        _ => return Err(Malformed),
                     };
                     // The hook fires only here, past the `fixlen_word`, and
                     // names the element subtype: generated code has to decide
@@ -784,20 +836,20 @@ impl IStream {
                     // Reject nesting beyond MAX_DEPTH (255) rather than risk
                     // unbounded recursion / stack growth (§4.9, §6.2).
                     if self.depth >= MAX_DEPTH {
-                        return Err(Error::InvalidMsg);
+                        return Err(Malformed);
                     }
                     self.depth += 1;
                     v.sequence_begin(id);
                 }
                 T_SEQUENCE_END => {
                     if self.depth == 0 {
-                        return Err(Error::InvalidMsg);
+                        return Err(Malformed);
                     }
                     self.depth -= 1;
                     v.sequence_end();
                 }
 
-                _ => return Err(Error::InvalidMsg),
+                _ => return Err(Malformed),
             }
         }
     }
@@ -810,7 +862,7 @@ impl IStream {
     /// the field loop: a single item is in progress at a time, so this cost is
     /// paid once per `feed`, not once per field.
     #[inline(never)]
-    fn resume_item<V: Visitor>(&mut self, buf: &[u8], pos: usize, v: &mut V) -> Result<usize> {
+    fn resume_item<V: Visitor>(&mut self, buf: &[u8], pos: usize, v: &mut V) -> Parsed {
         match self.resume {
             Resume::None => Ok(pos),
             Resume::Payload { .. } => Ok(self.deliver_payload(buf, pos, v)),
@@ -825,6 +877,14 @@ impl IStream {
                 } else {
                     self.int_array::<false, V>(buf, pos, id, remaining, v)
                 }
+            }
+            Resume::Float { id, fp64 } => {
+                self.resume = Resume::None;
+                Ok(if fp64 {
+                    self.float::<true, V>(buf, pos, id, v)
+                } else {
+                    self.float::<false, V>(buf, pos, id, v)
+                })
             }
             Resume::ArrayFix {
                 id,
@@ -860,7 +920,7 @@ impl IStream {
         id: Id,
         mut rem: usize,
         v: &mut V,
-    ) -> Result<usize> {
+    ) -> Parsed {
         let mut p = pos;
 
         // Bulk run — while a full varint is guaranteed readable, no element can
@@ -901,35 +961,70 @@ impl IStream {
         Ok(p)
     }
 
-    /// [`IStream::int_array`] for fixed-width float elements. Cannot fail: the
-    /// element width is already validated, so running out of bytes is the only
-    /// non-completing outcome.
+    /// Read one scalar float from `buf` at `pos` and push it to `v`, returning
+    /// the cursor position reached. If its bytes are not all here,
+    /// `self.resume` holds the field and the cursor has not moved.
+    #[inline(always)]
+    fn float<const FP64: bool, V: Visitor>(
+        &mut self,
+        buf: &[u8],
+        pos: usize,
+        id: Id,
+        v: &mut V,
+    ) -> usize {
+        let len = if FP64 { 8 } else { 4 };
+        if buf.len() - pos < len {
+            self.resume = Resume::Float { id, fp64: FP64 };
+            return pos;
+        }
+        // SAFETY: `len` bytes are readable at `pos`, just checked; a byte array
+        // has alignment 1.
+        unsafe {
+            let p = buf.as_ptr().add(pos);
+            if FP64 {
+                v.fp64(id, f64::from_le_bytes(*p.cast::<[u8; 8]>()));
+            } else {
+                v.fp32(id, f32::from_le_bytes(*p.cast::<[u8; 4]>()));
+            }
+        }
+        pos + len
+    }
+
+    /// [`IStream::int_array`] for fixed-width float elements: hand every whole
+    /// element `buf` holds over as one run. Cannot fail: the element width is
+    /// already validated, so running out of bytes is the only non-completing
+    /// outcome.
     #[inline(always)]
     fn fix_array<const FP64: bool, V: Visitor>(
         &mut self,
         buf: &[u8],
         pos: usize,
         id: Id,
-        mut rem: usize,
+        rem: usize,
         v: &mut V,
     ) -> usize {
         let elem_len = if FP64 { 8 } else { 4 };
-        let mut p = pos;
-        while rem > 0 {
-            if buf.len() - p < elem_len {
-                self.resume = Resume::ArrayFix {
-                    id,
-                    fp64: FP64,
-                    remaining: rem,
-                };
-                return p;
+        let n = rem.min((buf.len() - pos) / elem_len);
+        if n > 0 {
+            // SAFETY: `n * elem_len` bytes are readable at `pos`, by the `min`
+            // above; a byte array has alignment 1 and no invalid value.
+            unsafe {
+                let p = buf.as_ptr().add(pos);
+                if FP64 {
+                    v.fp64_run(id, core::slice::from_raw_parts(p.cast(), n));
+                } else {
+                    v.fp32_run(id, core::slice::from_raw_parts(p.cast(), n));
+                }
             }
-            // SAFETY: `elem_len` bytes are readable at `p`, just checked.
-            unsafe { emit_fixlen_value::<FP64, V>(buf, p, id, v) };
-            p += elem_len;
-            rem -= 1;
         }
-        p
+        if n < rem {
+            self.resume = Resume::ArrayFix {
+                id,
+                fp64: FP64,
+                remaining: rem - n,
+            };
+        }
+        pos + n * elem_len
     }
 
     /// Deliver as much of an in-progress string/blob payload as `buf` holds,
@@ -971,29 +1066,6 @@ impl IStream {
             }
         }
         pos
-    }
-}
-
-/// Decode 4 (`FP64 == false`) or 8 little-endian float bytes at `buf[pos..]` and
-/// push them to the visitor.
-///
-/// # Safety
-///
-/// `buf` must hold 4 (resp. 8) readable bytes at `pos`.
-#[inline]
-unsafe fn emit_fixlen_value<const FP64: bool, V: Visitor>(
-    buf: &[u8],
-    pos: usize,
-    id: Id,
-    v: &mut V,
-) {
-    let p = buf.as_ptr().add(pos);
-    if FP64 {
-        debug_assert!(pos + 8 <= buf.len());
-        v.fp64(id, f64::from_le_bytes(core::ptr::read_unaligned(p.cast())));
-    } else {
-        debug_assert!(pos + 4 <= buf.len());
-        v.fp32(id, f32::from_le_bytes(core::ptr::read_unaligned(p.cast())));
     }
 }
 
