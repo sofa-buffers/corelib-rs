@@ -3,10 +3,10 @@
 //!
 //! A generated encoder omits a field whose value equals its default. For a
 //! float that comparison must be on the **bit pattern**, not on IEEE `==`:
-//! CORELIB_PLAN §4.6 says floats round-trip bit-for-bit, so an array holding
-//! `-0.0` is *not* the default `[0.0, …]` and must be written. IEEE `==` says
-//! `-0.0 == 0.0` and would silently drop the sign. It also says `NaN != NaN`,
-//! which would make a NaN default never compare equal to itself.
+//! CORELIB_PLAN §4.6 says floats round-trip bit-for-bit, except a NaN, so an
+//! array holding `-0.0` is *not* the default `[0.0, …]` and must be written. IEEE
+//! `==` says `-0.0 == 0.0` and would silently drop the sign. It also says
+//! `NaN != NaN`, which would make a NaN default never compare equal to itself.
 //!
 //! [`bits_equal`] has the same shape for every schema — the element type is a
 //! type parameter, the default arrives as an argument — so it lives here once

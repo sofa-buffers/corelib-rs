@@ -745,6 +745,9 @@ impl<'a, F: FlushTake<'a>> OStream<'a, F> {
 
     /// Write a fixed-length field: header, `(len << 3) | subtype` varint, then
     /// the raw `data` bytes (already in wire/little-endian order for floats).
+    /// The one payload that is not written as given is a NaN: `Fp32` / `Fp64`
+    /// bytes holding one go out as the canonical NaN, exactly as
+    /// [`OStream::write_fp32`] / [`OStream::write_fp64`] write it (§4.6).
     ///
     /// The payload is validated **against the requested subtype** before any byte
     /// is written, so this byte-level entry point cannot produce a message a
@@ -760,16 +763,21 @@ impl<'a, F: FlushTake<'a>> OStream<'a, F> {
     ///
     /// The typed writers ([`OStream::write_fp32`], [`OStream::write_fp64`],
     /// [`OStream::write_str`], [`OStream::write_blob`]) are correct by
-    /// construction — a `&str` is UTF-8, `to_le_bytes` is the right width — and
-    /// pay none of this: they go through the unchecked path.
+    /// construction — a `&str` is UTF-8, a float's wire image is the right width
+    /// — and pay none of this: they go through the unchecked path.
     pub fn write_fixlen(&mut self, id: Id, data: &[u8], subtype: FixlenType) -> Result<()> {
         match subtype {
-            FixlenType::Fp32 if data.len() != 4 => return Err(Error::Argument),
-            FixlenType::Fp64 if data.len() != 8 => return Err(Error::Argument),
-            FixlenType::Str if core::str::from_utf8(data).is_err() => return Err(Error::Argument),
-            _ => {}
+            FixlenType::Fp32 => match data.try_into() {
+                Ok(bytes) => self.write_fp32(id, f32::from_le_bytes(bytes)),
+                Err(_) => Err(Error::Argument),
+            },
+            FixlenType::Fp64 => match data.try_into() {
+                Ok(bytes) => self.write_fp64(id, f64::from_le_bytes(bytes)),
+                Err(_) => Err(Error::Argument),
+            },
+            FixlenType::Str if core::str::from_utf8(data).is_err() => Err(Error::Argument),
+            FixlenType::Str | FixlenType::Blob => self.write_fixlen_unchecked(id, data, subtype),
         }
-        self.write_fixlen_unchecked(id, data, subtype)
     }
 
     /// [`OStream::write_fixlen`] without the subtype/payload agreement check —
@@ -851,15 +859,21 @@ impl<'a, F: FlushTake<'a>> OStream<'a, F> {
     }
 
     /// Write a 32-bit float field.
+    ///
+    /// Every NaN, whatever its sign, kind or payload, is written as the canonical
+    /// `0x7FC0_0000` (§4.6). Every other value keeps its exact bits.
     #[inline]
     pub fn write_fp32(&mut self, id: Id, value: f32) -> Result<()> {
-        self.write_fixlen_unchecked(id, &value.to_le_bytes(), FixlenType::Fp32)
+        self.write_fixlen_unchecked(id, &fp32_to_wire(value), FixlenType::Fp32)
     }
 
     /// Write a 64-bit float field.
+    ///
+    /// Every NaN, whatever its sign, kind or payload, is written as the canonical
+    /// `0x7FF8_0000_0000_0000` (§4.6). Every other value keeps its exact bits.
     #[inline]
     pub fn write_fp64(&mut self, id: Id, value: f64) -> Result<()> {
-        self.write_fixlen_unchecked(id, &value.to_le_bytes(), FixlenType::Fp64)
+        self.write_fixlen_unchecked(id, &fp64_to_wire(value), FixlenType::Fp64)
     }
 
     /// Write a string field (raw UTF-8 bytes, no NUL on the wire).
@@ -977,46 +991,104 @@ impl<'a, F: FlushTake<'a>> OStream<'a, F> {
     /// already written.
     ///
     /// That payload is the little-endian images of the elements back to back —
-    /// which on a little-endian host is *exactly the slice's own memory*. So the
-    /// whole run goes out as one byte slice: one capacity test and one bulk copy
-    /// (divided into buffer-sized runs across flushes when it has to be), rather
-    /// than a capacity test, a 4/8-byte copy and a cursor update per element.
-    /// It is the treatment [`OStream::write_varint_run`] gives the integer
-    /// arrays, and it is why a float array does not fall back to the scalar
-    /// path element by element.
+    /// which on a little-endian host is *exactly the slice's own memory*, as long
+    /// as no element is a NaN (§4.6 gives those one canonical encoding). So the
+    /// run is scanned for a NaN and then goes out as one byte slice: one capacity
+    /// test and one bulk copy (divided into buffer-sized runs across flushes when
+    /// it has to be), rather than a capacity test, a 4/8-byte copy and a cursor
+    /// update per element. It is the treatment [`OStream::write_varint_run`]
+    /// gives the integer arrays, and it is why a float array does not fall back
+    /// to the scalar path element by element. A run that does hold a NaN takes
+    /// [`OStream::write_float_run_canonical`].
     ///
-    /// A big-endian host has to byte-swap each element, so there the element
-    /// loop stays. The branch is a `cfg!` constant, so exactly one of the two
-    /// survives compilation.
+    /// The scan goes block by block, so a block is still in the L1 cache when it
+    /// is copied and a NaN sends only its own block down the slow path. An array
+    /// of up to 32 elements that fits in the buffer is scanned and copied in the
+    /// same step, without the `memcpy` call.
+    ///
+    /// A big-endian host has to byte-swap each element, so there every block
+    /// takes the element loop. The branch is a `cfg!` constant.
     #[inline]
-    fn write_fixlen_run<T: Copy, const N: usize>(
+    fn write_float_run<T: Copy, const N: usize>(
         &mut self,
         data: &[T],
-        to_le: fn(T) -> [u8; N],
+        is_nan: impl Fn(T) -> bool + Copy,
+        to_wire: impl Fn(T) -> [u8; N] + Copy,
     ) -> Result<()> {
-        if cfg!(target_endian = "little") {
+        if cfg!(target_endian = "big") {
+            return self.write_float_run_canonical(data, to_wire);
+        }
+        let len = core::mem::size_of_val(data);
+        if !data.is_empty() && data.len() <= 32 && len <= self.end - self.offset {
+            // SAFETY: `len` writable bytes remain at `offset`, the arm's `K` is
+            // at most `data.len()`, and `data` cannot alias the buffer (both are
+            // borrowed here).
+            let has_nan = unsafe {
+                let dst = self.buffer.as_mut_ptr().add(self.offset);
+                match data.len() {
+                    1..=2 => copy_run::<T, 1>(data, dst, is_nan),
+                    3..=4 => copy_run::<T, 2>(data, dst, is_nan),
+                    5..=8 => copy_run::<T, 4>(data, dst, is_nan),
+                    9..=16 => copy_run::<T, 8>(data, dst, is_nan),
+                    _ => copy_run::<T, 16>(data, dst, is_nan),
+                }
+            };
+            if has_nan {
+                // The cursor has not moved, so this overwrites the copy.
+                return self.write_float_run_canonical(data, to_wire);
+            }
+            self.offset += len;
+            return Ok(());
+        }
+        for block in data.chunks(FLOAT_BLOCK_BYTES / N) {
+            if has_nan(block, is_nan) {
+                self.write_float_run_canonical(block, to_wire)?;
+                continue;
+            }
             // SAFETY: `T` is `f32` or `f64` — the only two instantiations, and
-            // the `to_le` argument pins them — neither of which has padding or
-            // an invalid bit pattern, so `size_of_val(data)` initialized bytes
-            // are readable at `data.as_ptr()`; on a little-endian host they are
-            // the wire image of the run byte for byte.
+            // the `to_wire` argument pins them — neither of which has padding or
+            // an invalid bit pattern, so `size_of_val(block)` initialized bytes
+            // are readable at `block.as_ptr()`; on a little-endian host they are
+            // the wire image of the block byte for byte.
             let bytes = unsafe {
                 core::slice::from_raw_parts(
-                    data.as_ptr().cast::<u8>(),
-                    core::mem::size_of_val(data),
+                    block.as_ptr().cast::<u8>(),
+                    core::mem::size_of_val(block),
                 )
             };
-            return self.push_raw(bytes);
-        }
-        for &e in data {
-            // `push_raw` with a statically sized payload: the length is a
-            // constant here, so the copy lowers to a single store.
-            self.push_raw(&to_le(e))?;
+            self.push_raw(bytes)?;
         }
         Ok(())
     }
 
-    /// Write an array of 32-bit floats.
+    /// [`OStream::write_float_run`] one element at a time: the path for a run
+    /// that holds a NaN, and for every run on a big-endian host.
+    #[inline(never)]
+    fn write_float_run_canonical<T: Copy, const N: usize>(
+        &mut self,
+        data: &[T],
+        to_wire: impl Fn(T) -> [u8; N],
+    ) -> Result<()> {
+        let len = data.len() * N;
+        if len <= self.end - self.offset {
+            // The whole run fits: no capacity test per element.
+            let out = &mut self.buffer[self.offset..self.offset + len];
+            for (dst, &e) in out.chunks_exact_mut(N).zip(data) {
+                dst.copy_from_slice(&to_wire(e));
+            }
+            self.offset += len;
+            return Ok(());
+        }
+        for &e in data {
+            // `push_raw` with a statically sized payload: the length is a
+            // constant here, so the copy lowers to a single store.
+            self.push_raw(&to_wire(e))?;
+        }
+        Ok(())
+    }
+
+    /// Write an array of 32-bit floats. A NaN element is written as the canonical
+    /// NaN, as [`OStream::write_fp32`] does.
     ///
     /// A fixlen array **always** carries its `fixlen_word` (the shared element
     /// subtype/width word), even when the array is empty — a zero-count fixlen
@@ -1029,10 +1101,11 @@ impl<'a, F: FlushTake<'a>> OStream<'a, F> {
         }
         self.write_field_varint(id, T_FIXLENARRAY, data.len() as Unsigned)?;
         self.write_varint((4 << 3) | FixlenType::Fp32 as Unsigned)?;
-        self.write_fixlen_run(data, f32::to_le_bytes)
+        self.write_float_run(data, f32::is_nan, fp32_to_wire)
     }
 
-    /// Write an array of 64-bit floats.
+    /// Write an array of 64-bit floats. A NaN element is written as the canonical
+    /// NaN, as [`OStream::write_fp64`] does.
     ///
     /// A fixlen array **always** carries its `fixlen_word` (the shared element
     /// subtype/width word), even when the array is empty — a zero-count fixlen
@@ -1045,7 +1118,7 @@ impl<'a, F: FlushTake<'a>> OStream<'a, F> {
         }
         self.write_field_varint(id, T_FIXLENARRAY, data.len() as Unsigned)?;
         self.write_varint((8 << 3) | FixlenType::Fp64 as Unsigned)?;
-        self.write_fixlen_run(data, f64::to_le_bytes)
+        self.write_float_run(data, f64::is_nan, fp64_to_wire)
     }
 
     // --- sequence writers ---------------------------------------------------
@@ -1170,6 +1243,123 @@ impl<'a, F: FlushTake<'a>> OStream<'a, F> {
         self.depth -= 1;
         Ok(())
     }
+}
+
+/// Block size of the NaN scan in a float array too long for the short path:
+/// small enough for the L1 cache, a multiple of both element widths.
+const FLOAT_BLOCK_BYTES: usize = 4096;
+
+/// The wire image of an `fp32`: the value's own bits, little-endian, except that
+/// every NaN becomes the canonical one (CORELIB_PLAN §4.6, §6.5).
+///
+/// §6.5 prefers an integer test on the bits, because a fast-math option can
+/// remove a float compare. Rust has no such option, so `is_nan` always holds, and
+/// it is the cheaper test: fewer instructions for a scalar, and one SSE2 compare
+/// covers two vectors of elements, where SSE2 has no 64-bit integer compare.
+#[inline(always)]
+fn fp32_to_wire(value: f32) -> [u8; 4] {
+    let bits = if value.is_nan() {
+        0x7FC0_0000
+    } else {
+        value.to_bits()
+    };
+    bits.to_le_bytes()
+}
+
+/// [`fp32_to_wire`] for an `fp64`.
+#[inline(always)]
+fn fp64_to_wire(value: f64) -> [u8; 8] {
+    let bits = if value.is_nan() {
+        0x7FF8_0000_0000_0000
+    } else {
+        value.to_bits()
+    };
+    bits.to_le_bytes()
+}
+
+/// Whether `head` or `tail` holds a NaN.
+///
+/// No early exit: a fixed number of elements is what lets the compiler turn this
+/// into a few vector compares.
+#[inline(always)]
+fn either_has_nan<T: Copy, const K: usize>(
+    head: &[T; K],
+    tail: &[T; K],
+    is_nan: impl Fn(T) -> bool,
+) -> bool {
+    let mut found = false;
+    for i in 0..K {
+        found |= is_nan(head[i]) | is_nan(tail[i]);
+    }
+    found
+}
+
+/// The first and the last `K` elements of `data`. The two overlap when `data` is
+/// shorter than `2 * K`, so they cover every length from `K` to `2 * K` without a
+/// remainder loop.
+///
+/// # Safety
+///
+/// `K <= data.len()`.
+#[inline(always)]
+unsafe fn ends<T: Copy, const K: usize>(data: &[T]) -> (&[T; K], &[T; K]) {
+    debug_assert!(K <= data.len());
+    let head = data.as_ptr();
+    let tail = head.add(data.len() - K);
+    (&*head.cast(), &*tail.cast())
+}
+
+/// Copy `data` to `dst` and report whether it holds a NaN.
+///
+/// # Safety
+///
+/// `K <= data.len() <= 2 * K`, and `dst` is writable for all of `data` and does
+/// not overlap it.
+#[inline(always)]
+unsafe fn copy_run<T: Copy, const K: usize>(
+    data: &[T],
+    dst: *mut u8,
+    is_nan: impl Fn(T) -> bool,
+) -> bool {
+    let (head, tail) = ends::<T, K>(data);
+    // Loaded once, for the copy and the scan both.
+    let (head, tail) = (*head, *tail);
+    let tail_at = (data.len() - K) * core::mem::size_of::<T>();
+    dst.cast::<[T; K]>().write_unaligned(head);
+    dst.add(tail_at).cast::<[T; K]>().write_unaligned(tail);
+    either_has_nan(&head, &tail, is_nan)
+}
+
+/// Whether `data` holds a NaN. For a run of any length, but tuned for the long
+/// ones: 64 elements per step, with an exit after each step, then one step of 32.
+#[inline]
+fn has_nan<T: Copy>(data: &[T], is_nan: impl Fn(T) -> bool + Copy) -> bool {
+    let mut steps = data.chunks_exact(64);
+    for step in &mut steps {
+        // SAFETY: the step has exactly 64 elements.
+        let (head, tail) = unsafe { ends::<T, 32>(step) };
+        if either_has_nan(head, tail, is_nan) {
+            return true;
+        }
+    }
+    let mut chunks = steps.remainder().chunks_exact(32);
+    for chunk in &mut chunks {
+        // SAFETY: the chunk has exactly 32 elements.
+        let (head, tail) = unsafe { ends::<T, 16>(chunk) };
+        if either_has_nan(head, tail, is_nan) {
+            return true;
+        }
+    }
+    if data.len() < 32 {
+        return data.iter().any(|&e| is_nan(e));
+    }
+    if chunks.remainder().is_empty() {
+        return false;
+    }
+    // The remainder, as part of one last step of 32.
+    // SAFETY: `data` has at least 32 elements.
+    let (head, tail) = unsafe { ends::<T, 16>(&data[data.len() - 32..]) };
+    either_has_nan(head, tail, is_nan)
 }
 
 /// Unsigned integer element that can be widened to the wire value type.
