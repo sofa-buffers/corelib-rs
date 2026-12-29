@@ -166,13 +166,25 @@ amortised doubling, so a sparse array does not cost O(n²) copies (ARCHITECTURE
 ### A float array is compared by bit pattern: `sofab::float_bits`
 
 A generated encoder omits a field equal to its default (MESSAGE_SPEC §2), and
-floats round-trip bit-for-bit (CORELIB_PLAN §4.6), so an `fp32` / `fp64` array
-holding `-0.0` is not the default `[0.0, ...]`. `float_bits::bits_equal(a, b)`
-is true iff the lengths match and every element has the same IEEE-754 bit
-pattern: `+0.0` and `-0.0` differ, a NaN equals another NaN only when the
-patterns (payload included) are identical, and no IEEE `==` is involved. It
-takes two slices, so a field container and a literal default both work
-(`tests/float_bits_tests.rs`).
+floats other than NaN round-trip bit-for-bit (CORELIB_PLAN §4.6), so an `fp32`
+/ `fp64` array holding `-0.0` is not the default `[0.0, ...]`.
+`float_bits::bits_equal(a, b)` is true iff the lengths match and every element
+has the same IEEE-754 bit pattern: `+0.0` and `-0.0` differ, a NaN equals
+another NaN only when the patterns (payload included) are identical, and no
+IEEE `==` is involved. It takes two slices, so a field container and a literal
+default both work (`tests/float_bits_tests.rs`).
+
+### A NaN has one encoding
+
+CORELIB_PLAN §4.6: every NaN, whatever its sign, kind or payload, is written as
+`0x7FC00000` (`fp32`) or `0x7FF8000000000000` (`fp64`) — by `write_fp32` /
+`write_fp64`, for each element of `write_array_fp32` / `write_array_fp64`, and by
+`write_fixlen` with a float subtype. Every other value, `-0.0`, infinities and
+subnormals included, keeps its exact bits. The decoder accepts every NaN pattern
+and delivers a NaN (`tests/nan_tests.rs`).
+
+A float array is still copied as a block: it is scanned for a NaN first, and only
+a block of 4 KiB that holds one is written element by element.
 
 ### A boolean is tolerant on decode and canonical on encode
 
@@ -205,7 +217,7 @@ rejected for being non-canonical.
 | Streaming **in** | `IStream::feed` takes arbitrarily small chunks and suspends/resumes at any byte boundary; string/blob payloads are delivered incrementally. |
 | Zero unnecessary copies | `decode` parses straight from the input buffer and passes each `string`/`blob` payload through the callback as a piece of that buffer, valid until the callback returns; `feed` copies only the field-header bytes that straddle a chunk boundary. |
 | No allocation | The codec allocates **nothing** after construction — no wire number sizes anything it holds, on either side, on any path. Both codecs size their fixed state when they are built: a 30-byte carry in `IStream`, a 255-id run of held-back sequence headers in `OStream` (see [Sequences](#sequences)). The decoder dispatches into a monomorphized `Visitor` (no `dyn`, no boxing). Pinned by `tests/allocation_tests.rs`. |
-| Raw speed | `unsafe` pointer-advancing varint decode, bulk `copy_from_slice`, native little-endian loads, `#[inline]`/`#[cold]` hot/error split, `opt-level = 3` + fat-LTO. No array falls back to the scalar path element by element: an integer array is written in runs of whole varints under one capacity check, and an `fp32`/`fp64` array — whose payload on a little-endian host *is* the slice's own memory — as a single bulk run. |
+| Raw speed | `unsafe` pointer-advancing varint decode, bulk `copy_from_slice`, native little-endian loads, `#[inline]`/`#[cold]` hot/error split, `opt-level = 3` + fat-LTO. No array falls back to the scalar path element by element: an integer array is written in runs of whole varints under one capacity check, and an `fp32`/`fp64` array, whose payload on a little-endian host *is* the slice's own memory, is scanned for a NaN and copied in bulk. |
 | Type safety | Wire types and value widths live in the type system; array element widths are generic, so an invalid element size is unrepresentable. |
 | Cross-language compatibility | The shared `assets/test_vectors.json` is replayed — the same bytes every other port produces. |
 

@@ -309,10 +309,12 @@ fn write_array_of_fp64() {
 /// Two properties have to survive that, and neither is visible in the fixed
 /// vectors above:
 ///
-/// * **Bit-exactness.** The wire bytes are the bit pattern, not the value: a
-///   signalling NaN keeps its payload, `-0.0` its sign, a subnormal its
-///   mantissa. `to_le_bytes` is the reference, so the assertion holds on a
-///   big-endian host too — where the bulk run has to byte-swap after all.
+/// * **Bit-exactness.** The wire bytes are the bit pattern, not the value:
+///   `-0.0` keeps its sign, a subnormal its mantissa. `to_le_bytes` is the
+///   reference, so the assertion holds on a big-endian host too — where the bulk
+///   run has to byte-swap after all. The one exception is a NaN, which has a
+///   single encoding (§4.6): the signalling one here comes out as the canonical
+///   quiet one. `nan_tests.rs` covers that rule in full.
 /// * **Buffer-independence.** §5.1 lets that run be divided at any byte, so the
 ///   size of the buffer it is streamed through must not show in the output —
 ///   down to `MIN_OUTPUT_BUFFER`, where every element is split across a flush.
@@ -345,11 +347,15 @@ fn a_float_array_is_bit_exact_at_every_buffer_size() {
 
     // `[ header id 0 = FIXLENARRAY ][ count ][ fixlen_word ]` then the payload.
     let mut expect32 = vec![0x05, 0x09, 0x20];
-    for e in a32 {
+    expect32.extend_from_slice(&[0x00, 0x00, 0xC0, 0x7F]);
+    expect32.extend_from_slice(&[0x00, 0x00, 0xC0, 0x7F]);
+    for e in &a32[2..] {
         expect32.extend_from_slice(&e.to_le_bytes());
     }
     let mut expect64 = vec![0x05, 0x09, 0x41];
-    for e in a64 {
+    expect64.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x7F]);
+    expect64.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x7F]);
+    for e in &a64[2..] {
         expect64.extend_from_slice(&e.to_le_bytes());
     }
 
