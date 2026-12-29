@@ -115,6 +115,7 @@
 
 #![deny(missing_docs)]
 
+pub mod arrays;
 mod error;
 pub mod float_bits;
 mod istream;

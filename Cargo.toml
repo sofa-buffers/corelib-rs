@@ -48,7 +48,8 @@ harness = false
 # `sofab::seq::SeqVec` for `heapless::Vec<T, N>`, so a generated crate that
 # holds a schema-bounded wrapper array in fixed-capacity storage
 # (sofabgen `rust.allow_dynamic: false`) routes it through the same `seq`
-# helpers as a `Vec`. The trait lives here, so the impl has to as well.
+# helpers as a `Vec`. The trait lives here, so the impl has to as well. The
+# same goes for `sofab::arrays::FloatVec`, the destination of a float array.
 #
 # One feature per heapless major, because a `heapless::Vec` of 0.8 and one of
 # 0.9 are different types: `heapless` is 0.8, `heapless09` is 0.9 (a renamed

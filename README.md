@@ -163,6 +163,17 @@ Growth geometry is asserted too (`tests/seq_tests.rs`): `Vec` grows by its own
 amortised doubling, so a sparse array does not cost O(n²) copies (ARCHITECTURE
 §9.5 shape B).
 
+### A float array is decoded in runs: `sofab::arrays`
+
+The elements of an `fp32` / `fp64` array arrive at `Visitor::fp32_run` /
+`fp64_run`, as many at once as the current chunk holds, as a slice of their
+little-endian wire bytes. `arrays::append(&mut dest, run)` adds a run to the end
+of a container; on a little-endian host that is one block copy. The container is
+anything implementing `arrays::FloatVec`: `Vec<T>` always, `heapless::Vec<T, N>`
+with the `heapless` or `heapless09` feature. A visitor that overrides no run
+callback gets each element through `fp32()` / `fp64()`. A scalar float always
+arrives there and never as a run (`tests/float_run_tests.rs`).
+
 ### A float array is compared by bit pattern: `sofab::float_bits`
 
 A generated encoder omits a field equal to its default (MESSAGE_SPEC §2), and
@@ -217,7 +228,7 @@ rejected for being non-canonical.
 | Streaming **in** | `IStream::feed` takes arbitrarily small chunks and suspends/resumes at any byte boundary; string/blob payloads are delivered incrementally. |
 | Zero unnecessary copies | `decode` parses straight from the input buffer and passes each `string`/`blob` payload through the callback as a piece of that buffer, valid until the callback returns; `feed` copies only the field-header bytes that straddle a chunk boundary. |
 | No allocation | The codec allocates **nothing** after construction — no wire number sizes anything it holds, on either side, on any path. Both codecs size their fixed state when they are built: a 30-byte carry in `IStream`, a 255-id run of held-back sequence headers in `OStream` (see [Sequences](#sequences)). The decoder dispatches into a monomorphized `Visitor` (no `dyn`, no boxing). Pinned by `tests/allocation_tests.rs`. |
-| Raw speed | `unsafe` pointer-advancing varint decode, bulk `copy_from_slice`, native little-endian loads, `#[inline]`/`#[cold]` hot/error split, `opt-level = 3` + fat-LTO. No array falls back to the scalar path element by element: an integer array is written in runs of whole varints under one capacity check, and an `fp32`/`fp64` array, whose payload on a little-endian host *is* the slice's own memory, is scanned for a NaN and copied in bulk. |
+| Raw speed | `unsafe` pointer-advancing varint decode, bulk `copy_from_slice`, native little-endian loads, `#[inline]`/`#[cold]` hot/error split, `opt-level = 3` + fat-LTO. No array falls back to the scalar path element by element: an integer array is written in runs of whole varints under one capacity check, and an `fp32`/`fp64` array, whose payload on a little-endian host *is* the slice's own memory, is scanned for a NaN and copied in bulk, and read back in bulk. |
 | Type safety | Wire types and value widths live in the type system; array element widths are generic, so an invalid element size is unrepresentable. |
 | Cross-language compatibility | The shared `assets/test_vectors.json` is replayed — the same bytes every other port produces. |
 
@@ -357,7 +368,7 @@ impl Visitor for My {
     fn string(&mut self, id: Id, _total: usize, _off: usize, c: &[u8]) {
         if id == 3 { self.s.push_str(std::str::from_utf8(c).unwrap()); }
     }
-    // blob(), fp32(), fp64(), array_begin(), sequence_begin(), … as needed
+    // blob(), fp32(), fp32_run(), array_begin(), sequence_begin(), … as needed
 }
 
 let mut sink = My::default();
@@ -622,7 +633,7 @@ path, for any message.
 cargo build --release            # opt-level 3, fat LTO
 cargo test                       # unit + integration + doctests (incl. shared vectors)
 cargo test --release             # the same suite in the shipped configuration
-cargo test --all-features        # + the heapless 0.8 / 0.9 impls of `seq::SeqVec` and their tests
+cargo test --all-features        # + the heapless 0.8 / 0.9 impls of `seq::SeqVec` and `arrays::FloatVec`
 ./coverage.sh                    # llvm-cov: summary + HTML + lcov.info
 ```
 
